@@ -1,7 +1,116 @@
 #include "src/families/qwen/qwen4exp_engine/rocm/executor.hpp"
 #include "src/families/qwen/qwen4exp_engine/rocm/executor_internal.hpp"
 
+#include <sys/stat.h>
+
+#include <cstdio>
+#include <mutex>
+#include <string>
+#include <vector>
+
 namespace gufo::models::qwen4exp::rocm {
+
+// Route tracing (localai fork): GUFO_QWEN_ROUTE_TRACE=PATH appends, while
+// PATH.on exists, every trunk MoE layer's routed expert ids to PATH. Format
+// (little-endian): "GUFOQRT1", u32 version 1, u32 layers, u32 experts,
+// u32 top_k; then records: u8 'R', u8 kind (0 none, 1 decode, 2 prefill,
+// 3 verify), u8 flags (1 last_only, 2 batched, 4 prefill phase), u8 0,
+// u32 layer, u32 tokens, i64 steady-clock ns, tokens * top_k i32 ids.
+namespace {
+struct RouteTraceState {
+  std::mutex mutex;
+  std::FILE* file{nullptr};
+  bool opened{false};
+  std::vector<std::int32_t> host;
+  std::atomic<bool> active{false};
+  std::atomic<std::int64_t> checked_ns{0};
+};
+RouteTraceState& TraceState() {
+  static RouteTraceState state;
+  return state;
+}
+const char* TracePath() {
+  static const char* path = std::getenv("GUFO_QWEN_ROUTE_TRACE");
+  return path;
+}
+std::int64_t TraceNowNs() {
+  return std::chrono::duration_cast<std::chrono::nanoseconds>(
+             std::chrono::steady_clock::now().time_since_epoch())
+      .count();
+}
+template <typename T>
+void TracePut(std::FILE* f, T value) {
+  std::fwrite(&value, sizeof(value), 1, f);
+}
+}  // namespace
+
+bool RouteTraceActive() {
+  const char* path = TracePath();
+  if (path == nullptr || *path == '\0')
+    return false;
+  auto& s = TraceState();
+  const std::int64_t now = TraceNowNs();
+  if (now - s.checked_ns.load(std::memory_order_relaxed) > 50'000'000) {
+    s.checked_ns.store(now, std::memory_order_relaxed);
+    struct stat st {};
+    const std::string on = std::string(path) + ".on";
+    s.active.store(::stat(on.c_str(), &st) == 0, std::memory_order_relaxed);
+  }
+  return s.active.load(std::memory_order_relaxed);
+}
+
+void Executor::TraceRoutes(const DeviceLayer& l, const std::int32_t* ids,
+                           std::uint32_t n_tokens, std::uint8_t flags) const {
+  const Config& c = config();
+  const auto addr = reinterpret_cast<std::uintptr_t>(&l);
+  const auto index_in = [addr](const std::vector<DeviceLayer>& v) -> int {
+    if (v.empty())
+      return -1;
+    const auto base = reinterpret_cast<std::uintptr_t>(v.data());
+    if (addr < base || addr >= base + v.size() * sizeof(DeviceLayer))
+      return -1;
+    return static_cast<int>((addr - base) / sizeof(DeviceLayer));
+  };
+  int layer = index_in(model_->layers());
+  if (layer < 0)
+    layer = index_in(prompt_layers_);
+  if (layer < 0 || ids == nullptr || n_tokens == 0)
+    return;  // the MTP block or a draft layer
+  const std::size_t count = std::size_t{n_tokens} * c.num_experts_used;
+  auto& s = TraceState();
+  const std::lock_guard<std::mutex> lock(s.mutex);
+  if (!s.opened) {
+    s.opened = true;
+    s.file = std::fopen(TracePath(), "wb");
+    if (s.file != nullptr) {
+      std::fwrite("GUFOQRT1", 1, 8, s.file);
+      TracePut<std::uint32_t>(s.file, 1);
+      TracePut<std::uint32_t>(s.file, c.num_layers);
+      TracePut<std::uint32_t>(s.file, c.num_experts);
+      TracePut<std::uint32_t>(s.file, c.num_experts_used);
+    }
+  }
+  if (s.file == nullptr)
+    return;
+  if (s.host.size() < count)
+    s.host.resize(count);
+  if (hipMemcpyAsync(s.host.data(), ids, count * sizeof(std::int32_t),
+                     hipMemcpyDeviceToHost, stream_) != hipSuccess ||
+      hipStreamSynchronize(stream_) != hipSuccess)
+    return;
+  TracePut<std::uint8_t>(s.file, 'R');
+  TracePut<std::uint8_t>(s.file,
+                         static_cast<std::uint8_t>(route_trace_mode + 1));
+  TracePut<std::uint8_t>(
+      s.file, static_cast<std::uint8_t>(flags | (prefill_phase ? 4 : 0)));
+  TracePut<std::uint8_t>(s.file, 0);
+  TracePut<std::uint32_t>(s.file, static_cast<std::uint32_t>(layer));
+  TracePut<std::uint32_t>(s.file, n_tokens);
+  TracePut<std::int64_t>(s.file, TraceNowNs());
+  std::fwrite(s.host.data(), sizeof(std::int32_t), count, s.file);
+  if (static_cast<std::uint32_t>(layer) + 1 == c.num_layers)
+    std::fflush(s.file);
+}
 
 // Executor's per-layer operators: projections, expert routing, the
 // hyper-connection mixers, PLE, linear and full attention, and MoE.
@@ -1556,6 +1665,8 @@ bool Executor::Moe(const DeviceLayer& l, const float* x, float* out,
   if (!fused)
     ExpertCounts(s_.ids, s_.expert_counts, n_tokens, c.num_experts, used,
                  stream_);
+  if (!capturing_ && RouteTraceActive())
+    TraceRoutes(l, s_.ids, n_tokens, last_only ? 1 : 0);
   if (ExpertMatrixRows(n_tokens)) {
     counts_tokens_ = n_tokens;
     if (!Check(hipMemcpyAsync(counts_host_, s_.expert_counts,

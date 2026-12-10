@@ -9,7 +9,7 @@ namespace gufo::models::qwen4exp::rocm {
 bool Executor::Run(Session& session, std::uint64_t key, bool graph,
                    const std::function<bool()>& pass, std::string* error_msg,
                    bool synchronize) const {
-  if (!allow_decode_graphs_)
+  if (!allow_decode_graphs_ || RouteTraceActive())
     graph = false;
   // Every pass (and so every capture) ends with its weight prefetches joined.
   const auto body = [&] {
@@ -125,6 +125,9 @@ bool Executor::Forward(Session& session, std::span<const std::int32_t> tokens,
   }
   const bool speculative = mode == ForwardMode::kVerify;
   PrefillPhase phase(mode == ForwardMode::kPrefill);
+  RouteTraceMode trace_mode(mode == ForwardMode::kPrefill ? 1
+                             : speculative                  ? 2
+                                                            : 0);
   selected_logits_ = nullptr;
   wide_rows_ = 0;
   DropReadyQ8();

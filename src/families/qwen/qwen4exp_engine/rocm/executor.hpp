@@ -40,6 +40,12 @@
 #include "src/families/qwen/vision/device_input.hpp"
 
 namespace gufo::models::qwen4exp::rocm {
+
+/// Route tracing (localai fork measurement mode): true while
+/// GUFO_QWEN_ROUTE_TRACE names the output file and `<file>.on` exists
+/// (checked at most every 50 ms). Traced passes run eagerly (no decode
+/// graphs) and synchronize once per MoE layer.
+bool RouteTraceActive();
 class Executor;
 }  // namespace gufo::models::qwen4exp::rocm
 
@@ -918,6 +924,10 @@ private:
   /// Orders the main stream after the work queued on side_stream_.
   bool JoinSide(std::string* error_msg) const;
   /// Routing, then the MoeFfn stage (stages_).
+  /// Appends one route record (RouteTraceActive) for a trunk layer's
+  /// device [n_tokens][top_k] ids; flags: 1 last_only, 2 batched rows.
+  void TraceRoutes(const DeviceLayer& l, const std::int32_t* ids,
+                   std::uint32_t n_tokens, std::uint8_t flags) const;
   bool Moe(const DeviceLayer& l, const float* x, float* out,
            std::uint32_t n_tokens, std::string* error_msg,
            bool last_only = false) const;

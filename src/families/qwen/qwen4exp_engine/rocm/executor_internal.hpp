@@ -112,6 +112,17 @@ struct PrefillPhase {
   }
   ~PrefillPhase() { prefill_phase = previous; }
 };
+/// Route tracing (localai fork measurement mode, GUFO_QWEN_ROUTE_TRACE=PATH):
+/// the kind of the Forward running on this thread (0 decode, 1 prefill,
+/// 2 verify), -1 outside one.
+inline thread_local int route_trace_mode = -1;
+struct RouteTraceMode {
+  int previous;
+  explicit RouteTraceMode(int mode) : previous(route_trace_mode) {
+    route_trace_mode = mode;
+  }
+  ~RouteTraceMode() { route_trace_mode = previous; }
+};
 inline bool MatrixRows(std::uint32_t rows) {
   return prefill_phase || rows > kVecBatch;
 }
